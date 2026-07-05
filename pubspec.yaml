@@ -1,0 +1,47 @@
+name: nextlevel_you
+description: "A new Flutter project."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # 🌐 Network & Storage
+  http: ^1.1.0
+  flutter_secure_storage: ^9.2.0
+
+  # 🎥 Video & Media
+  video_player: ^2.8.1
+  chewie: ^1.7.1
+
+  # 📊 Utils
+  intl: ^0.20.2  # 🔧 ИСПРАВЛЕНО: с 0.18.1 на 0.20.2
+  universal_html: ^2.2.3
+  fl_chart: ^0.66.0
+  cupertino_icons: ^1.0.6
+
+  # 🖼️ КОМПЬЮТЕРНОЕ ЗРЕНИЕ
+  camera: ^0.10.5
+  google_ml_kit: ^0.18.0
+  image_picker: ^1.0.4
+  flutter_tts: ^3.8.5
+  shared_preferences: ^2.2.2
+
+  # Разрешения
+  permission_handler: ^11.0.1
+
+  flutter_localizations:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+
+flutter:
+  uses-material-design: true

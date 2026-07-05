@@ -1,0 +1,450 @@
+// lib/screens/training/workout_execution_screen.dart
+
+import 'package:flutter/material.dart';
+import 'package:camera/camera.dart';
+import 'package:google_ml_kit/google_ml_kit.dart';
+import 'package:flutter/services.dart';
+
+// Импорт наших CV модулей
+import '../../cv/exercise_model.dart';
+import '../../cv/angle_calculator.dart';
+import '../../cv/exercise_analyzer.dart';
+import '../../cv/feedback_generator.dart';
+import '../../cv/pose_detector.dart';
+
+class WorkoutExecutionScreen extends StatefulWidget {
+  final ExerciseType exerciseType;
+  final String workoutName;
+  
+  const WorkoutExecutionScreen({
+    super.key,
+    required this.exerciseType,
+    required this.workoutName,
+  });
+
+  @override
+  State<WorkoutExecutionScreen> createState() => _WorkoutExecutionScreenState();
+}
+
+class _WorkoutExecutionScreenState extends State<WorkoutExecutionScreen> {
+  // Камера
+  CameraController? _cameraController;
+  List<CameraDescription>? _cameras;
+  bool _isCameraReady = false;
+  
+  // Детекция позы
+  PoseDetector? _poseDetector;
+  Pose? _currentPose;
+  bool _isProcessing = false;
+  
+  // Анализ упражнений
+  late ExerciseAnalyzer _analyzer;
+  late FeedbackGenerator _feedback;
+  
+  // Состояние UI
+  int _currentReps = 0;
+  List<String> _currentErrors = [];
+  bool _isWorkoutActive = true;
+  DateTime? _workoutStartTime;
+  
+  // Контроль производительности
+  int _frameSkip = 0;
+  final int _processEveryNFrames = 3; // Обрабатываем каждый 3-й кадр
+  
+  @override
+  void initState() {
+    super.initState();
+    _initCamera();
+    _initPoseDetector();
+    _analyzer = ExerciseAnalyzer(exercise: widget.exerciseType);
+    _feedback = FeedbackGenerator();
+    _workoutStartTime = DateTime.now();
+  }
+  
+  Future<void> _initCamera() async {
+    // Получаем список доступных камер
+    _cameras = await availableCameras();
+    
+    // Берем фронтальную камеру (для тренировок удобнее)
+    final frontCamera = _cameras!.firstWhere(
+      (camera) => camera.lensDirection == CameraLensDirection.front,
+      orElse: () => _cameras!.first,
+    );
+    
+    _cameraController = CameraController(
+      frontCamera,
+      ResolutionPreset.medium, // 720p - оптимально для детекции
+      enableAudio: false,
+    );
+    
+    await _cameraController!.initialize();
+    
+    if (!mounted) return;
+    
+    setState(() {
+      _isCameraReady = true;
+    });
+    
+    // Запускаем поток обработки кадров
+    _startImageStream();
+  }
+  
+  void _initPoseDetector() {
+    _poseDetector = PoseDetector();
+  }
+  
+  void _startImageStream() {
+    if (_cameraController == null) return;
+    
+    _cameraController!.startImageStream((CameraImage image) async {
+      // Пропускаем кадры для производительности
+      _frameSkip++;
+      if (_frameSkip < _processEveryNFrames) return;
+      _frameSkip = 0;
+      
+      if (_isProcessing || !_isWorkoutActive) return;
+      
+      _isProcessing = true;
+      
+      try {
+        // Детекция позы
+        final pose = await _poseDetector?.detectFromCamera(
+          image, 
+          _cameraController!.description,
+        );
+        
+        if (pose != null && mounted) {
+          setState(() {
+            _currentPose = pose;
+          });
+          
+          // Анализ упражнения
+          final (repCompleted, analysis) = _analyzer.analyzeFrame(pose);
+          
+          if (repCompleted && analysis != null && mounted) {
+            setState(() {
+              _currentReps = _analyzer.getResult(_workoutStartTime!, DateTime.now()).totalReps;
+              _currentErrors = [];
+            });
+            
+            // Обратная связь при правильном повторении
+            if (analysis.isCorrect) {
+              _feedback.onCorrectRep(_currentReps, context);
+            } else {
+              // Показываем первую ошибку
+              if (analysis.errors.isNotEmpty) {
+                _feedback.onError(
+                  FeedbackGenerator.getErrorText(analysis.errors.first),
+                  context,
+                );
+                setState(() {
+                  _currentErrors = analysis.errors;
+                });
+              }
+            }
+          } else if (analysis != null && analysis.errors.isNotEmpty && mounted) {
+            // Показываем ошибки в реальном времени
+            setState(() {
+              _currentErrors = analysis.errors;
+            });
+          }
+        }
+      } catch (e) {
+        print('Ошибка обработки: $e');
+      } finally {
+        _isProcessing = false;
+      }
+    });
+  }
+  
+  Future<void> _finishWorkout() async {
+    if (!_isWorkoutActive) return;
+    
+    _isWorkoutActive = false;
+    await _cameraController?.stopImageStream();
+    
+    final endTime = DateTime.now();
+    final result = _analyzer.getResult(_workoutStartTime!, endTime);
+    
+    // Показываем итоговую обратную связь
+    await _feedback.onWorkoutComplete(result, context);
+    
+    // Возвращаем результат на предыдущий экран
+    if (mounted) {
+      Navigator.pop(context, result);
+    }
+  }
+  
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.workoutName),
+        backgroundColor: Colors.black,
+        actions: [
+          // Кнопка завершения тренировки
+          IconButton(
+            icon: const Icon(Icons.stop_circle, color: Colors.red),
+            onPressed: () => _showFinishDialog(),
+          ),
+        ],
+      ),
+      body: Stack(
+        children: [
+          // Видео с камеры
+          if (_isCameraReady && _cameraController != null)
+            Positioned.fill(
+              child: CameraPreview(_cameraController!),
+            ),
+          
+          // Скелет поверх видео
+          if (_currentPose != null && _isCameraReady)
+            Positioned.fill(
+              child: CustomPaint(
+                painter: PosePainter(
+                  pose: _currentPose!,
+                  errorPoints: _getErrorPoints(),
+                ),
+              ),
+            ),
+          
+          // Информационная панель сверху
+          Positioned(
+            top: 16,
+            left: 16,
+            right: 16,
+            child: Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.black.withOpacity(0.7),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'ПОВТОРЕНИЯ',
+                        style: TextStyle(color: Colors.white70, fontSize: 12),
+                      ),
+                      Text(
+                        '$_currentReps',
+                        style: const TextStyle(
+                          color: Colors.green,
+                          fontSize: 32,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: Colors.green.withOpacity(0.3),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: const Text(
+                      'АНАЛИЗ АКТИВЕН',
+                      style: TextStyle(color: Colors.green, fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          
+          // Панель ошибок внизу
+          if (_currentErrors.isNotEmpty)
+            Positioned(
+              bottom: 80,
+              left: 16,
+              right: 16,
+              child: Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.red.withOpacity(0.9),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.warning, color: Colors.white),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        FeedbackGenerator.getErrorText(_currentErrors.first),
+                        style: const TextStyle(color: Colors.white, fontSize: 16),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          
+          // Инструкция в центре (если нет позы)
+          if (_currentPose == null && _isCameraReady)
+            const Center(
+              child: Container(
+                padding: EdgeInsets.all(20),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.accessibility_new, size: 48, color: Colors.white70),
+                    SizedBox(height: 12),
+                    Text(
+                      'Встаньте в кадр',
+                      style: TextStyle(color: Colors.white, fontSize: 18),
+                    ),
+                    SizedBox(height: 8),
+                    Text(
+                      'Чтобы начать анализ',
+                      style: TextStyle(color: Colors.white70),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: _finishWorkout,
+        backgroundColor: Colors.red,
+        child: const Icon(Icons.check, color: Colors.white),
+      ),
+    );
+  }
+  
+  /// Определяем точки для подсветки ошибок
+  List<int> _getErrorPoints() {
+    final errorPoints = <int>[];
+    for (final error in _currentErrors) {
+      if (error.contains('Колени')) {
+        errorPoints.addAll([25, 26]); // индексы коленей
+      }
+      if (error.contains('Спина')) {
+        errorPoints.addAll([11, 12, 23, 24]); // плечи и бедра
+      }
+      if (error.contains('локте') || error.contains('глубже')) {
+        errorPoints.addAll([13, 14]); // локти
+      }
+    }
+    return errorPoints;
+  }
+  
+  void _showFinishDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Завершить тренировку?'),
+        content: Text('Вы выполнили $_currentReps повторений. Завершить?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('ПРОДОЛЖИТЬ'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              Navigator.pop(context);
+              _finishWorkout();
+            },
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.green),
+            child: const Text('ЗАВЕРШИТЬ'),
+          ),
+        ],
+      ),
+    );
+  }
+  
+  @override
+  void dispose() {
+    _cameraController?.dispose();
+    _poseDetector?.dispose();
+    _feedback.dispose();
+    super.dispose();
+  }
+}
+
+// Отрисовщик скелета
+class PosePainter extends CustomPainter {
+  final Pose pose;
+  final List<int> errorPoints;
+  
+  PosePainter({
+    required this.pose,
+    this.errorPoints = const [],
+  });
+  
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paintNormal = Paint()
+      ..color = Colors.green
+      ..strokeWidth = 3
+      ..style = PaintingStyle.stroke;
+    
+    final paintError = Paint()
+      ..color = Colors.red
+      ..strokeWidth = 5
+      ..style = PaintingStyle.stroke;
+    
+    final pointPaint = Paint()
+      ..color = Colors.yellow
+      ..style = PaintingStyle.fill;
+    
+    // Рисуем соединения
+    for (final connection in _connections) {
+      final start = pose.landmarks[connection.$1];
+      final end = pose.landmarks[connection.$2];
+      
+      if (start == null || end == null) continue;
+      if (start.visibility < 0.4 || end.visibility < 0.4) continue;
+      
+      final startPoint = Offset(start.x * size.width, start.y * size.height);
+      final endPoint = Offset(end.x * size.width, end.y * size.height);
+      
+      final isError = errorPoints.contains(connection.$1.index) || 
+                      errorPoints.contains(connection.$2.index);
+      
+      canvas.drawLine(startPoint, endPoint, isError ? paintError : paintNormal);
+    }
+    
+    // Рисуем точки
+    for (int i = 0; i < pose.landmarks.length; i++) {
+      final landmark = pose.landmarks[i];
+      if (landmark.visibility < 0.4) continue;
+      
+      final point = Offset(landmark.x * size.width, landmark.y * size.height);
+      canvas.drawCircle(point, 6, pointPaint);
+      
+      // Если точка с ошибкой - обводим красным
+      if (errorPoints.contains(i)) {
+        canvas.drawCircle(point, 9, Paint()..color = Colors.red..style = PaintingStyle.stroke);
+      }
+    }
+  }
+  
+  @override
+  bool shouldRepaint(covariant PosePainter oldDelegate) {
+    return oldDelegate.pose != pose || oldDelegate.errorPoints != errorPoints;
+  }
+}
+
+// Соединения для скелета
+const _connections = [
+  (PoseLandmarkType.leftShoulder, PoseLandmarkType.leftElbow),
+  (PoseLandmarkType.leftElbow, PoseLandmarkType.leftWrist),
+  (PoseLandmarkType.rightShoulder, PoseLandmarkType.rightElbow),
+  (PoseLandmarkType.rightElbow, PoseLandmarkType.rightWrist),
+  (PoseLandmarkType.leftShoulder, PoseLandmarkType.rightShoulder),
+  (PoseLandmarkType.leftShoulder, PoseLandmarkType.leftHip),
+  (PoseLandmarkType.rightShoulder, PoseLandmarkType.rightHip),
+  (PoseLandmarkType.leftHip, PoseLandmarkType.rightHip),
+  (PoseLandmarkType.leftHip, PoseLandmarkType.leftKnee),
+  (PoseLandmarkType.leftKnee, PoseLandmarkType.leftAnkle),
+  (PoseLandmarkType.rightHip, PoseLandmarkType.rightKnee),
+  (PoseLandmarkType.rightKnee, PoseLandmarkType.rightAnkle),
+];
